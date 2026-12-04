@@ -49,8 +49,13 @@ body{margin:0;background:#E8ECF2;font-family:var(--font);display:flex;justify-co
 .input-foot{display:flex;align-items:center;justify-content:space-between;margin-top:8px}
 .voice-btn{display:inline-flex;align-items:center;gap:7px;min-height:44px;padding:0 14px;border:0.5px solid var(--border);background:var(--bg);border-radius:22px;font-size:13px;color:var(--text);cursor:pointer;font-family:var(--font)}
 .voice-btn.listening{background:var(--primary-soft);border-color:var(--primary);color:var(--primary)}
+.voice-btn.loading{background:var(--bg);border-color:var(--border);color:var(--text-sub);cursor:wait}
 .voice-btn svg{width:16px;height:16px}
 .char-count{font-size:11px;color:var(--text-sub)}
+.voice-progress{margin-top:8px;font-size:11px;color:var(--text-sub);display:none}
+.voice-progress.show{display:block}
+.voice-progress-bar{height:3px;background:var(--border);border-radius:2px;margin-top:5px;overflow:hidden}
+.voice-progress-bar i{display:block;height:100%;width:0;background:var(--primary);transition:width .2s}
 .cat-row{display:flex;align-items:center;gap:12px;margin:18px 0 6px}
 .cat-wrap{width:72px;height:72px;flex-shrink:0;background:#EDF1F6;border-radius:var(--radius);display:flex;align-items:center;justify-content:center;overflow:hidden}
 .cat-wrap svg{width:68px;height:68px}
@@ -266,9 +271,13 @@ body{margin:0;background:#E8ECF2;font-family:var(--font);display:flex;justify-co
         <div class="input-foot">
           <button class="voice-btn" id="voiceBtn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>
-            <span id="voiceLabel">按住说话</span>
+            <span id="voiceLabel">点击说话</span>
           </button>
           <span class="char-count" id="charCount">0 / 300</span>
+        </div>
+        <div class="voice-progress" id="voiceProgress">
+          <span id="voiceProgressText">首次使用需下载离线识别模型…</span>
+          <div class="voice-progress-bar"><i id="voiceProgressBar"></i></div>
         </div>
       </div>
       <div class="cat-row">
@@ -815,20 +824,102 @@ body{margin:0;background:#E8ECF2;font-family:var(--font);display:flex;justify-co
   $('mergeBtn').addEventListener('click',function(){doImport('merge');});
   $('overwriteBtn').addEventListener('click',function(){doImport('overwrite');});
 
-  var voiceDemo=['地铁上有人外放短视频，声音大得像在自己家','周报又被打回来改了第三遍，需求从头到尾都没说清楚','快递柜又坏了，取个件绕了三栋楼'];
-  var voiceIndex=0;
-  $('voiceBtn').addEventListener('click',function(){
-    var btn=this;
-    if(btn.classList.contains('listening'))return;
-    btn.classList.add('listening');
-    $('voiceLabel').innerHTML='正在听<span class="listening-dot">…</span>';
-    $('quickCatHint').textContent='我在听，慢慢说';
-    setTimeout(function(){
-      $('quickText').value=voiceDemo[voiceIndex%voiceDemo.length];voiceIndex++;
-      $('charCount').textContent=$('quickText').value.length+' / 300';
-      btn.classList.remove('listening');$('voiceLabel').textContent='按住说话';
-      $('quickCatHint').textContent='写下来，就先放下';toast('听好了，文字已经填好');
-    },1100);
+  // ===== 真实离线语音识别（按需加载，首次录音才下载模型）=====
+  var asrPipeline=null, asrLoading=null, mediaRecorder=null, audioChunks=[], voiceState='idle';
+  function voiceProgress(text,pct){
+    var box=$('voiceProgress');
+    if(text===null){box.classList.remove('show');return;}
+    box.classList.add('show');$('voiceProgressText').textContent=text;
+    $('voiceProgressBar').style.width=(pct==null?0:Math.max(0,Math.min(100,pct)))+'%';
+  }
+  function loadAsr(){
+    if(asrPipeline)return Promise.resolve(asrPipeline);
+    if(asrLoading)return asrLoading;
+    asrLoading=(async function(){
+      voiceProgress('正在加载离线识别引擎…',0);
+      var mod=await import('./asr/asr-bundle.js');
+      var env=mod.env;
+      env.allowLocalModels=true;env.allowRemoteModels=false;
+      // 必须用相对路径：transformers.js 对含子路径的绝对 URL 拼接有 bug，会导致 tokenizer 加载失败
+      env.localModelPath='./asr/model/';
+      env.backends.onnx.wasm.wasmPaths={
+        wasm:'./asr/wasm/ort-wasm-simd-threaded.wasm',
+        mjs:'./asr/wasm/ort-wasm-simd-threaded.mjs'
+      };
+      env.backends.onnx.wasm.numThreads=1;env.backends.onnx.wasm.proxy=false;
+      asrPipeline=await mod.pipeline('automatic-speech-recognition','whisper-tiny',{
+        dtype:'q8',device:'wasm',
+        progress_callback:function(p){
+          if(p.status==='progress'&&p.total)voiceProgress('下载模型 '+Math.round(p.progress)+'%',p.progress);
+          else if(p.status==='done')voiceProgress('模型文件就绪',100);
+        }
+      });
+      return asrPipeline;
+    })();
+    return asrLoading.catch(function(e){asrLoading=null;throw e;});
+  }
+  function resetVoice(){
+    voiceState='idle';$('voiceBtn').classList.remove('listening','loading');
+    $('voiceLabel').textContent='点击说话';$('quickCatHint').textContent='写下来，就先放下';
+    voiceProgress(null);
+    if(mediaRecorder&&mediaRecorder.state!=='inactive'){try{mediaRecorder.stop();}catch(e){}}
+  }
+  async function decodeToPCM(blob){
+    var AC=window.AudioContext||window.webkitAudioContext;
+    var ac=new AC({sampleRate:16000});
+    try{
+      var buf=await ac.decodeAudioData(await blob.arrayBuffer());
+      var pcm=buf.getChannelData(0);
+      if(buf.sampleRate!==16000){
+        var ratio=16000/buf.sampleRate,out=new Float32Array(Math.floor(pcm.length*ratio));
+        for(var i=0;i<out.length;i++)out[i]=pcm[Math.floor(i/ratio)];
+        pcm=out;
+      }
+      return pcm;
+    }finally{ac.close();}
+  }
+  async function transcribe(blob){
+    voiceProgress('正在识别你说的话…',null);
+    try{
+      var pcm=await decodeToPCM(blob);
+      var t=await loadAsr();
+      var out=await t(pcm,{language:'chinese',task:'transcribe'});
+      var text=(out&&out.text||'').trim();
+      if(!text){toast('没听清，再说一次试试');return;}
+      $('quickText').value=text;
+      $('charCount').textContent=text.length+' / 300';
+      setCat('quick','happy',1800);
+      $('quickCatHint').textContent='听好了，先歇会儿';toast('识别完成，可以再改改');
+      setTimeout(function(){$('quickCatHint').textContent='写下来，就先放下';},2200);
+    }catch(e){
+      toast('识别失败，请检查网络后重试，或直接手动输入');
+    }finally{resetVoice();}
+  }
+  $('voiceBtn').addEventListener('click',async function(){
+    if(voiceState==='loading')return;
+    if(voiceState==='recording'){resetVoice();return;} // 第二次点击结束录音
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+      toast('当前环境不支持录音，请在已发布的 HTTPS 页面使用');return;
+    }
+    try{
+      var stream=await navigator.mediaDevices.getUserMedia({audio:true});
+      audioChunks=[];
+      mediaRecorder=new MediaRecorder(stream);
+      mediaRecorder.ondataavailable=function(e){if(e.data&&e.data.size)audioChunks.push(e.data);};
+      mediaRecorder.onstop=function(){
+        stream.getTracks().forEach(function(t){t.stop();});
+        var blob=new Blob(audioChunks,{type:mediaRecorder.mimeType||'audio/webm'});
+        if(blob.size){voiceState='loading';$('voiceBtn').classList.add('loading');
+          $('voiceLabel').textContent='识别中…';transcribe(blob);}
+        else{toast('没录到声音，再试一次');resetVoice();}
+      };
+      mediaRecorder.start();
+      voiceState='recording';$('voiceBtn').classList.add('listening');
+      $('voiceLabel').innerHTML='正在听<span class="listening-dot">…</span>';
+      $('quickCatHint').textContent='我在听，慢慢说';
+    }catch(e){
+      toast('需要允许麦克风权限才能说话哦');
+    }
   });
 
   $('saveQuickBtn').addEventListener('click',function(){
@@ -920,6 +1011,7 @@ body{margin:0;background:#E8ECF2;font-family:var(--font);display:flex;justify-co
     toast('已重置为 5 条示例，工作有 3 条可试展开');
   });
   renderDomains();
+  renderList();
 })();
 if('serviceWorker' in navigator){
   window.addEventListener('load',function(){
